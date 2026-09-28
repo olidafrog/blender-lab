@@ -21,7 +21,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 from common import enable_gpu, experiment_paths  # noqa: E402
-from nodes import auto_layout, how_to_tweak, material_from_group  # noqa: E402
+from nodes import auto_layout, group, how_to_tweak, material_from_group  # noqa: E402
 from comp import LEGACY, compositor, post_group, use_saved_render  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "library" / "node-groups"))
 from build_clouds import cloud_material_group, neon_group, seed_points, shape_group, volume_material  # noqa: E402
@@ -85,12 +85,15 @@ P = {
     # --- camera / render ---
     "lens": 50.0,
     "cam_dist": 9.0,
-    "cam_elev": 2.0,           # degrees
+    "cam_elev": 2.0,           # degrees; negative = camera below the cloud, looking up
+    "cam_aim": 0.0,            # aim this far above the cloud centre, fraction of size
+    "air": 0.0,                # aerial perspective: haze optical depth between camera and cloud (0 = off)
+    "air_color": None,         # haze tint over the sky colour behind; None = white
     "exposure": -1.0,
     "view": "Khronos PBR Neutral",            # AgX | Khronos PBR Neutral | Standard
     "look": "AgX - Base Contrast",
     "volume_bounces": 128,
-    "grain": 0.03,
+    "grain": 0.06,             # film grain, ± fraction of brightness
     "glow": 0.6,
     "glow_size": 0.35,          # 0..1 reach of the bloom
 }
@@ -114,10 +117,10 @@ PRESETS = {
                    sun_color=(1.0, 0.5, 0.25, 1.0), sun_power=14.0,
                    sky_top=(0.022, 0.097, 0.19, 1.0), sky_bottom=(0.127, 0.11, 0.125, 1.0),
                    sky_below=(0.03, 0.025, 0.045, 1.0), sky_strength=2.0,
-                   sky_span=0.2, cam_dist=30, lens=85, cam_elev=-3),
+                   sky_span=0.2, cam_dist=75, lens=200, cam_elev=-3, air=0.35),
     # ref 04: towering cumulonimbus
     "tower": dict(form="tower", up_bias=0.4, size=6.0, aspect=(1.0, 0.8, 1.3), tiers=(24, 120, 800, 4000, 14000), prop="none",
-                  sun_elev=45, sun_azim=40, cam_dist=16, cam_elev=12, lens=35,
+                  sun_elev=45, sun_azim=40, cam_dist=28, cam_elev=-12, cam_aim=0.17, lens=60, air=0.45,
                   sky_top=(0.01, 0.03, 0.1, 1.0), sky_bottom=(0.1, 0.15, 0.25, 1.0)),
     # ref 05: plume lit from below by a hot source
     "plume": dict(form="plume", base_cut=-9, size=4.0, aspect=(0.8, 0.8, 1.6), tiers=(22, 100, 700, 3500, 12000), prop="lava",
@@ -159,12 +162,27 @@ Objects in the cloud — "Neon" node (Colour, Strength). Move the Rod or Ring an
 It lights the cloud from inside; it shows through only within ~0.3 m of the surface.
 Emitters do not cast shadows.
 
-Post — Compositing tab, "Post" node: Glow, Grain. After a new render (F12), set
-"Source" to Off.
+Air (sunset, tower) — select "Air" (the long box in front of the camera), "Air" node:
+- Haze (0–2): how much air sits between you and the cloud. 0 = right next to it,
+  0.3–0.5 = a few km away. It veils the cloud toward the sky colour behind it, so the
+  sky itself never changes. Tint colours the haze (white = pure sky colour).
+  If you move the camera, the box does not follow: rebuild, or move and stretch it so
+  it still runs from just in front of the camera to past the cloud.
 
-Presets: rebuild with --set preset='"pink_rod"' | '"pink_ring"' | '"sunset"' |
-'"tower"' | '"plume"'. Built by experiments/clouds/scripts/build.py. Changes made here
-are lost on rebuild; copy good values back into P.
+Camera — scale model: the cloud is 3–6 m wide. Only distance ÷ cloud size matters.
+  pink presets ~3 widths on 45–50 mm (close product shot); sunset ~17 widths on 200 mm
+  (telephoto, flattened); tower ~3 heights on 60 mm from below the cloud base, looking
+  up (a storm a few km away).
+
+Post — Compositing tab, "Post" node: Glow; Grain (± fraction of brightness, 0.06 =
+light film grain, 0 = clean). After a new render (F12), set "Source" to Off.
+
+Presets: each preset is its own file in output/: clouds.blend (pink_rod),
+clouds_pink_ring.blend, clouds_sunset.blend, clouds_tower.blend, clouds_plume.blend.
+To make one from scratch or with changes:
+  tools/blender.sh experiments/clouds/scripts/build.py --set preset='"sunset"' --save
+Built by experiments/clouds/scripts/build.py. Changes made here are lost on rebuild;
+copy good values back into P (or PRESETS) there.
 """
 
 
@@ -200,6 +218,25 @@ def add_props(scene, cloud_centre):
     bpy.ops.object.shade_smooth()
 
 
+def sky_gradient(nt):
+    """The designed sky colour for the current ray direction (world or volume shader)."""
+    geo = nt.nodes.new("ShaderNodeNewGeometry")
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    nt.links.new(geo.outputs["Incoming"], sep.inputs[0])
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    mr.inputs["From Min"].default_value = P["sky_span"]    # Incoming points back to the camera
+    mr.inputs["From Max"].default_value = -P["sky_span"]
+    nt.links.new(sep.outputs["Z"], mr.inputs["Value"])
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    e = ramp.color_ramp.elements
+    e[0].position, e[0].color = 0.0, P["sky_below"] or P["sky_bottom"]
+    e[1].position, e[1].color = 1.0, P["sky_top"]
+    mid = e.new(0.5)
+    mid.color = P["sky_bottom"]
+    nt.links.new(mr.outputs[0], ramp.inputs[0])
+    return ramp.outputs[0]
+
+
 def world(scene):
     """sky = gradient: the designed gradient lights and shows.
     sky = physical: the physical sky (Belt of Venus, warm horizon) lights and shows.
@@ -224,22 +261,7 @@ def world(scene):
         k.inputs[7].default_value = (P["sky_light"],) * 3 + (1.0,)
         phys = k.outputs[2]
     if P["sky"] in ("gradient", "split"):
-        # vertical gradient by view elevation: sky_below → sky_bottom (horizon) → sky_top
-        geo = nt.nodes.new("ShaderNodeNewGeometry")
-        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
-        nt.links.new(geo.outputs["Incoming"], sep.inputs[0])
-        mr = nt.nodes.new("ShaderNodeMapRange")
-        mr.inputs["From Min"].default_value = P["sky_span"]    # Incoming points back to the camera
-        mr.inputs["From Max"].default_value = -P["sky_span"]
-        nt.links.new(sep.outputs["Z"], mr.inputs["Value"])
-        ramp = nt.nodes.new("ShaderNodeValToRGB")
-        e = ramp.color_ramp.elements
-        e[0].position, e[0].color = 0.0, P["sky_below"] or P["sky_bottom"]
-        e[1].position, e[1].color = 1.0, P["sky_top"]
-        mid = e.new(0.5)
-        mid.color = P["sky_bottom"]
-        nt.links.new(mr.outputs[0], ramp.inputs[0])
-        grad = ramp.outputs[0]
+        grad = sky_gradient(nt)                    # sky_below → sky_bottom (horizon) → sky_top
     if phys and grad:
         lp = nt.nodes.new("ShaderNodeLightPath")
         mix = nt.nodes.new("ShaderNodeMix")
@@ -256,6 +278,63 @@ def world(scene):
     else:
         nt.links.new(phys or grad, bg.inputs["Color"])
     scene.world = w
+
+
+def air_group(length):
+    """Aerial perspective as one node: out = in·e^(-τ) + air·(1 - e^(-τ)) along the box, where air
+    is the designed sky colour in that direction × Tint. Sky pixels therefore stay exactly as
+    designed and only the cloud is veiled. Absorption σ plus emission σ·air, σ = Haze / length."""
+    ng, gi, go = group("Air", [
+        ("Haze", "NodeSocketFloat", P["air"], 0.0, 2.0),          # optical depth across the scene
+        ("Tint", "NodeSocketColor", P["air_color"] or (1.0, 1.0, 1.0, 1.0), None, None),
+    ], [("Volume", "NodeSocketShader")])
+    N, L = ng.nodes, ng.links
+    sigma = N.new("ShaderNodeMath")
+    sigma.operation = "DIVIDE"
+    L.new(gi.outputs["Haze"], sigma.inputs[0])
+    sigma.inputs[1].default_value = length
+    ab = N.new("ShaderNodeVolumeAbsorption")
+    ab.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    L.new(sigma.outputs[0], ab.inputs["Density"])
+    em = N.new("ShaderNodeEmission")
+    tint = N.new("ShaderNodeMix")
+    tint.data_type, tint.blend_type = "RGBA", "MULTIPLY"
+    tint.inputs[0].default_value = 1.0
+    if P["sky"] == "physical":
+        tint.inputs[6].default_value = P["sky_bottom"]
+    else:
+        L.new(sky_gradient(ng), tint.inputs[6])
+    L.new(gi.outputs["Tint"], tint.inputs[7])
+    em2 = N.new("ShaderNodeMath")          # the sky is shown at sky_strength: match it
+    em2.operation = "MULTIPLY"
+    L.new(sigma.outputs[0], em2.inputs[0])
+    em2.inputs[1].default_value = P["sky_strength"]
+    L.new(tint.outputs[2], em.inputs["Color"])
+    L.new(em2.outputs[0], em.inputs["Strength"])
+    add = N.new("ShaderNodeAddShader")
+    L.new(ab.outputs[0], add.inputs[0])
+    L.new(em.outputs[0], add.inputs[1])
+    L.new(add.outputs[0], go.inputs["Volume"])
+    auto_layout(ng)
+    return ng
+
+
+def add_air(scene, cam_loc, aim):
+    """A camera-only haze box from just in front of the camera to past the cloud."""
+    view = aim - cam_loc
+    d = view.length
+    near, far = 0.05 * d, d + P["size"]
+    length = far - near
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    box = bpy.context.active_object
+    box.name = "Air"
+    box.location = cam_loc + view.normalized() * (near + far) / 2
+    box.rotation_euler = view.to_track_quat("Z", "Y").to_euler()
+    box.scale = (4 * far, 4 * far, length)     # wide enough to fill the frame, long along the view
+    for flag in ("visible_shadow", "visible_diffuse", "visible_glossy", "visible_transmission",
+                 "visible_volume_scatter"):
+        setattr(box, flag, False)              # only camera rays see the air: it never dims the sun
+    box.data.materials.append(volume_material("Air", air_group(length)))
 
 
 def build_scene():
@@ -310,8 +389,11 @@ def build_scene():
     cam.data.lens = P["lens"]
     ce = math.radians(P["cam_elev"])
     cam.location = (0, -P["cam_dist"] * math.cos(ce), P["cam_dist"] * math.sin(ce))
-    cam.rotation_euler = (centre - cam.location).to_track_quat("-Z", "Y").to_euler()
+    aim = centre + Vector((0, 0, P["cam_aim"] * P["size"]))
+    cam.rotation_euler = (aim - cam.location).to_track_quat("-Z", "Y").to_euler()
     scene.camera = cam
+    if P["air"] > 0:
+        add_air(scene, cam.location.copy(), aim)
 
     scene.render.resolution_x = P["res_x"]
     scene.render.resolution_y = P["res_y"]
@@ -363,7 +445,7 @@ def post():
     glare.inputs["Threshold"].default_value = 1.0
     glare.inputs["Size"].default_value = P["glow_size"]
     ng.links.new(gi.outputs["Glow"], glare.inputs["Strength"])
-    # grain: white noise on pixel coordinates, centred on 0, scaled by Grain
+    # grain: white noise on pixel coordinates, multiplied in (±Grain of brightness, like film)
     coords = ng.nodes.new("CompositorNodeImageCoordinates")
     noise = ng.nodes.new("ShaderNodeTexWhiteNoise")
     noise.noise_dimensions = "2D"
@@ -373,12 +455,17 @@ def post():
     ng.links.new(noise.outputs["Value"], centred.inputs[0])
     centred.inputs[1].default_value = 0.5
     amt = ng.nodes.new("ShaderNodeMath")
-    amt.operation = "MULTIPLY"
+    amt.operation = "MULTIPLY_ADD"                # 1 + 2·Grain·(n − 0.5)
     ng.links.new(centred.outputs[0], amt.inputs[0])
-    ng.links.new(gi.outputs["Grain"], amt.inputs[1])
+    two = ng.nodes.new("ShaderNodeMath")
+    two.operation = "MULTIPLY"
+    ng.links.new(gi.outputs["Grain"], two.inputs[0])
+    two.inputs[1].default_value = 2.0
+    ng.links.new(two.outputs[0], amt.inputs[1])
+    amt.inputs[2].default_value = 1.0
     add = ng.nodes.new("ShaderNodeMix")
     add.data_type = "RGBA"
-    add.blend_type = "ADD"
+    add.blend_type = "MULTIPLY"
     add.clamp_factor = False
     add.inputs[0].default_value = 1.0
     ng.links.new(glare.outputs["Image"], add.inputs[6])
@@ -401,7 +488,8 @@ if __name__ == "__main__":
     if args.save:
         if not args.norender:
             use_saved_render(scene, raw, EXP["output"])
-        blend = EXP["output"] / f"{EXP['name']}.blend"
+        suffix = "" if P["preset"] == "pink_rod" else f"_{P['preset']}"
+        blend = EXP["output"] / f"{EXP['name']}{suffix}.blend"
         bpy.ops.wm.save_as_mainfile(filepath=str(blend))
         bpy.ops.file.make_paths_relative()
         bpy.ops.wm.save_as_mainfile(filepath=str(blend))
